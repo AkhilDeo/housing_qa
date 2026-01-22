@@ -6,6 +6,13 @@ answer against the gold label.
 """
 
 from __future__ import annotations
+import random
+
+# CRITICAL: Set vLLM multiprocessing method BEFORE any imports that touch vLLM.
+# vLLM v1 uses its own VLLM_WORKER_MULTIPROC_METHOD env var (ignores Python's
+# multiprocessing.set_start_method). Must be set before vLLM is imported.
+import os
+os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
 import argparse
 import concurrent.futures
@@ -25,6 +32,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from openai import OpenAI
 
 from common.api_client import (
+    _chat_completions_create_with_retries,
     _response_to_jsonable,
     _responses_create_with_retries,
     collect_text,
@@ -42,6 +50,7 @@ from common.config import (
     DEFAULT_OUTPUT_DIR,
     DEFAULT_REASONING_EFFORT,
     DEFAULT_STATUTE_PROGRAM_DIR,
+    DEFAULT_STATUTES,
     DEFAULT_SWIPL_TIMEOUT,
     DEFAULT_TEMPERATURE,
     METADATA_DIRNAME,
@@ -459,6 +468,33 @@ def metadata_indicates_pass(metadata_path: Path) -> bool:
         return False
 
 
+def invoke_model(
+    client: OpenAI,
+    args: argparse.Namespace,
+    messages: List[Dict[str, str]],
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Call either the Responses API or an OpenAI-compatible Chat API."""
+    if getattr(args, "api_type", "responses") == "chat":
+        response = _chat_completions_create_with_retries(
+            client,
+            model=args.model,
+            messages=messages,
+            max_tokens=args.max_output_tokens,
+            **temperature_kwargs(args.model, args.temperature),
+        )
+    else:
+        response = _responses_create_with_retries(
+            client,
+            model=args.model,
+            input=messages,
+            max_output_tokens=args.max_output_tokens,
+            **temperature_kwargs(args.model, args.temperature),
+            **reasoning_kwargs(args.reasoning_effort),
+        )
+    json_payload = _response_to_jsonable(response)
+    raw_text = collect_text(json_payload or response)
+    return json_payload, raw_text
+
 
 def build_messages(
     sample: QuestionSample,
@@ -803,7 +839,7 @@ def build_standalone_messages(sample: QuestionSample, statutes_text: str, shots:
                     defense_available_in_eviction(eviction_action, partial_payment_accepted_by_landlord).
 
                 answer('Yes') :- can_tenant_raise_defense_partial_payment_in_eviction.
-                answer('No') :- \+ can_tenant_raise_defense_partial_payment_in_eviction.
+                answer('No') :- \\+ can_tenant_raise_defense_partial_payment_in_eviction.
 
                 main :- answer(Answer), write(Answer), nl.
                 :- initialization(main).
@@ -903,22 +939,19 @@ def standalone_worker(
     exec_status = "pending"
 
     try:
-        client = OpenAI()
+        client_kwargs: Dict[str, Any] = {}
+        if getattr(args, "api_base", None):
+            client_kwargs["base_url"] = args.api_base
+        if getattr(args, "api_key", None):
+            client_kwargs["api_key"] = args.api_key
+        client = OpenAI(**client_kwargs)
         statutes_text = format_statutes(sample.statutes)
         metadata["statutes_prompt_text"] = statutes_text
 
         messages = build_standalone_messages(sample, statutes_text, shots=getattr(args, "few_shot_count", 0))
-        response = _responses_create_with_retries(
-            client,
-            model=args.model,
-            input=messages,
-            max_output_tokens=args.max_output_tokens,
-            **temperature_kwargs(args.model, args.temperature),
-            **reasoning_kwargs(args.reasoning_effort),
-        )
-        json_payload = _response_to_jsonable(response)
+        json_payload, raw_text = invoke_model(client, args, messages)
         metadata["generation"]["raw_response"] = json_payload
-        metadata["generation"]["raw_text"] = collect_text(json_payload or response)
+        metadata["generation"]["raw_text"] = raw_text
         module_text = extract_prolog_block(metadata["generation"].get("raw_text") or "")
         metadata["parsed_program_length"] = len(module_text)
         if not module_text.strip():
@@ -968,16 +1001,7 @@ def standalone_worker(
                         resample_messages = build_standalone_messages(
                             sample, statutes_text, shots=getattr(args, "few_shot_count", 0)
                         )
-                        resample_resp = _responses_create_with_retries(
-                            client,
-                            model=args.model,
-                            input=resample_messages,
-                            max_output_tokens=args.max_output_tokens,
-                            **temperature_kwargs(args.model, args.temperature),
-                            **reasoning_kwargs(args.reasoning_effort),
-                        )
-                        resample_json = _response_to_jsonable(resample_resp)
-                        resample_text = collect_text(resample_json or resample_resp)
+                        resample_json, resample_text = invoke_model(client, args, resample_messages)
                         candidate_program = extract_prolog_block(resample_text)
                         resample_record = {
                             "attempt": attempt,
@@ -1036,16 +1060,7 @@ def standalone_worker(
                             return_code,
                         )
                         fix_messages = build_fix_messages_standalone(sample, statutes_text, complete_program, stderr)
-                        fix_resp = _responses_create_with_retries(
-                            client,
-                            model=args.model,
-                            input=fix_messages,
-                            max_output_tokens=args.max_output_tokens,
-                            **temperature_kwargs(args.model, args.temperature),
-                            **reasoning_kwargs(args.reasoning_effort),
-                        )
-                        fix_json = _response_to_jsonable(fix_resp)
-                        fix_text = collect_text(fix_json or fix_resp)
+                        fix_json, fix_text = invoke_model(client, args, fix_messages)
                         fixed_code = extract_prolog_block(fix_text)
                         attempt_record = {
                             "attempt": attempt,
@@ -1218,7 +1233,12 @@ def bundle_worker(
     exec_status = "pending"
 
     try:
-        client = OpenAI()
+        client_kwargs = {}
+        if getattr(args, "api_base", None):
+            client_kwargs["base_url"] = args.api_base
+        if getattr(args, "api_key", None):
+            client_kwargs["api_key"] = args.api_key
+        client = OpenAI(**client_kwargs)
         staged_paths = stage_statute_modules(statute_modules, statute_dest_dir)
         bundle_path = statute_dest_dir / statute_bundle_filename
         bundle_module_name = Path(statute_bundle_filename).stem
@@ -1230,17 +1250,9 @@ def bundle_worker(
         statutes_with_sigs = format_statute_with_signatures(sample.statutes, statute_modules)
 
         messages = build_messages(sample, statutes_with_sigs)
-        response = _responses_create_with_retries(
-            client,
-            model=args.model,
-            input=messages,
-            max_output_tokens=args.max_output_tokens,
-            **temperature_kwargs(args.model, args.temperature),
-            **reasoning_kwargs(args.reasoning_effort),
-        )
-        json_payload = _response_to_jsonable(response)
+        json_payload, raw_text = invoke_model(client, args, messages)
         metadata["generation"]["raw_response"] = json_payload
-        metadata["generation"]["raw_text"] = collect_text(json_payload or response)
+        metadata["generation"]["raw_text"] = raw_text
         module_text = extract_prolog_block(metadata["generation"].get("raw_text") or "")
         metadata["parsed_program_length"] = len(module_text)
         if not module_text.strip():
@@ -1291,16 +1303,7 @@ def bundle_worker(
                             return_code,
                         )
                         resample_messages = build_messages(sample, statutes_with_sigs)
-                        resample_resp = _responses_create_with_retries(
-                            client,
-                            model=args.model,
-                            input=resample_messages,
-                            max_output_tokens=args.max_output_tokens,
-                            **temperature_kwargs(args.model, args.temperature),
-                            **reasoning_kwargs(args.reasoning_effort),
-                        )
-                        resample_json = _response_to_jsonable(resample_resp)
-                        resample_text = collect_text(resample_json or resample_resp)
+                        resample_json, resample_text = invoke_model(client, args, resample_messages)
                         candidate_body = extract_prolog_block(resample_text)
                         resample_record = {
                             "attempt": attempt,
@@ -1361,16 +1364,7 @@ def bundle_worker(
                             return_code,
                         )
                         fix_messages = build_fix_messages_bundle(sample, statutes_with_sigs, current_body, stderr)
-                        fix_resp = _responses_create_with_retries(
-                            client,
-                            model=args.model,
-                            input=fix_messages,
-                            max_output_tokens=args.max_output_tokens,
-                            **temperature_kwargs(args.model, args.temperature),
-                            **reasoning_kwargs(args.reasoning_effort),
-                        )
-                        fix_json = _response_to_jsonable(fix_resp)
-                        fix_text = collect_text(fix_json or fix_resp)
+                        fix_json, fix_text = invoke_model(client, args, fix_messages)
                         fixed_body = extract_prolog_block(fix_text)
                         attempt_record = {
                             "attempt": attempt,
@@ -1612,6 +1606,24 @@ def parse_args() -> argparse.Namespace:
         help="If self-correct attempts fail to compile, resample from the original prompt up to 2 * self-correct-max times.",
     )
     parser.add_argument("--verbose", action="store_true", help="Enable debug logging.")
+    parser.add_argument(
+        "--api-type",
+        choices=("responses", "chat"),
+        default="responses",
+        help="API style to call (OpenAI Responses vs. chat.completions-compatible servers such as vLLM).",
+    )
+    parser.add_argument(
+        "--api-base",
+        type=str,
+        default=None,
+        help="Override the OpenAI base URL (e.g., http://localhost:8000/v1 for vLLM).",
+    )
+    parser.add_argument(
+        "--api-key",
+        type=str,
+        default=None,
+        help="Override the OpenAI API key (useful for local servers that accept dummy keys).",
+    )
     args = parser.parse_args()
     if args.standalone and args.batch:
         parser.error("--standalone cannot be used with --batch mode.")

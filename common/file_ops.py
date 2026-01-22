@@ -55,10 +55,16 @@ def load_questions(path: Path) -> List[Dict[str, Any]]:
             return json.load(payload)
 
 
-def collect_required_statute_ids(samples: Iterable[Dict[str, Any]]) -> Set[int]:
+def _extract_statutes(sample: Any) -> List[Dict[str, Any]]:
+    if isinstance(sample, dict):
+        return sample.get("statutes", []) or []
+    return getattr(sample, "statutes", []) or []
+
+
+def collect_required_statute_ids(samples: Iterable[Any]) -> Set[int]:
     statute_ids: Set[int] = set()
     for sample in samples:
-        for statute in sample.get("statutes", []):
+        for statute in _extract_statutes(sample):
             statute_idx = statute.get("statute_idx")
             if statute_idx is None:
                 continue

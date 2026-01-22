@@ -4,8 +4,7 @@
 This script samples compiled statute modules, asks judge models whether the Prolog matches the
 natural language statute, retries the judgement three times with majority voting, and finally
 regenerates two additional Prolog modules so that a stronger judge can check self-consistency across
-three candidates. Results are persisted as JSONL so individual statutes flagged by each method are
-easy to inspect and compare.
+three candidates.
 """
 
 from __future__ import annotations
